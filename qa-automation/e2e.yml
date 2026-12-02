@@ -35,13 +35,54 @@
   vars:
     guid: "{{ lookup('ansible.builtin.env', 'GUID') }}"
     rhel2: "rhel-{{ guid }}-2"
+    rhel2_ssh: "ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 root@{{ rhel2 }}"
   tasks:
-    - name: Run insights-client on rhel2
-      ansible.builtin.command:
-        cmd: "ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 root@{{ rhel2 }} insights-client"
-      register: _insights_run
-      timeout: 300
-      changed_when: true
+    - name: Verify this is a lab instance
+      ansible.builtin.assert:
+        that: guid is match('^[a-z0-9]+$')
+        fail_msg: "The Zero Touch runner must supply a valid lab GUID."
+
+    - name: Upload Lightspeed data from rhel2
+      block:
+        - name: Run insights-client on rhel2
+          ansible.builtin.command: "{{ rhel2_ssh }} insights-client"
+          register: _insights_run
+          timeout: 300
+          changed_when: true
+      rescue:
+        # Don't rerun Module 01: it force-registers the host and changes packages.
+        # Repair only the Insights registration when the client reports stale state.
+        - name: Confirm this is the known machine-ID registration error
+          ansible.builtin.assert:
+            that:
+              - (_insights_run.rc | default(-1)) == 1
+              - >-
+                'Machine-id found, insights-client can not be registered' in
+                ((_insights_run.stdout | default('')) ~ (_insights_run.stderr | default('')))
+            fail_msg: >-
+              insights-client failed for another reason; no registration reset attempted.
+              {{ _insights_run.stderr | default('') }} {{ _insights_run.stdout | default('') }}
+
+        - name: Verify the instance host exists in this Satellite
+          ansible.builtin.command:
+            argv: [hammer, host, info, --name, "{{ rhel2 }}.lab"]
+          changed_when: false
+
+        - name: Reset the stale Lightspeed registration on the lab host
+          ansible.builtin.command: "{{ rhel2_ssh }} insights-client --unregister"
+          timeout: 300
+          changed_when: true
+
+        - name: Register the lab host with Lightspeed again
+          ansible.builtin.command: "{{ rhel2_ssh }} insights-client --register"
+          timeout: 300
+          changed_when: true
+
+        - name: Verify Lightspeed upload after registration recovery
+          ansible.builtin.command: "{{ rhel2_ssh }} insights-client"
+          register: _insights_run
+          timeout: 300
+          changed_when: true
 
     - name: Show insights-client output
       ansible.builtin.debug:
