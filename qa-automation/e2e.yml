@@ -1,7 +1,8 @@
 ---
 # E2E — Replay automatable student actions (Red Hat Lightspeed lab LB1141)
 #
-# Modules 01-03, 06: SKIPPED (informational or HCC browser-only)
+# Module 01: Prepare the disposable lab (Satellite registration and baseline packages)
+# Modules 02-03, 06: SKIPPED (informational or HCC browser-only)
 # Module 04: Run insights-client on rhel2 (generates Lightspeed advisor data)
 # Module 05: Apply errata RHSA-2026:1472 to rhel2, validate openssl upgraded
 #
@@ -24,11 +25,10 @@
         ansible_ssh_common_args: "-o StrictHostKeyChecking=no"
         groups: satellite
 
-# ── Module 04: Run insights-client on rhel2 ─────────────────────────
-# Student runs insights-client to generate Lightspeed advisor data.
-# Remediation is done via the Satellite UI (not automatable via hammer).
+# Match the prerequisites in runtime-automation/module-01-overview/setup-satellite.sh.
+# This preparation force-registers rhel2 and changes packages. Run only on disposable QA labs.
+- name: "Module 01 - Prepare rhel2 for E2E"
 
-- name: "Module 04 - Run insights-client on rhel2"
   hosts: satellite
   gather_facts: false
   become: true
@@ -42,16 +42,50 @@
         that: guid is match('^[a-z0-9]+$')
         fail_msg: "The Zero Touch runner must supply a valid lab GUID."
 
-    - name: Upload Lightspeed data from rhel2
+    - name: Generate the Satellite registration command for the lab host
+      ansible.builtin.command:
+        argv:
+          - hammer
+          - host-registration
+          - generate-command
+          - --activation-key
+          - RHEL10
+          - --setup-insights
+          - '1'
+          - --insecure
+          - '1'
+          - --force
+          - '1'
+      register: _registration_command
+      failed_when: _registration_command.rc != 0 or not (_registration_command.stdout | trim)
+      changed_when: false
+      no_log: true
+
+    - name: Register rhel2 with the lab Satellite
+      ansible.builtin.command: "{{ rhel2_ssh }} {{ _registration_command.stdout | trim | quote }}"
+      timeout: 300
+      changed_when: true
+      no_log: true
+
+    - name: Restore the Module 01 polkit baseline on rhel2
+      ansible.builtin.command: "{{ rhel2_ssh }} dnf downgrade -y polkit"
+      timeout: 300
+      changed_when: true
+
+    - name: Install the Module 01 libvpx version on rhel2
+      ansible.builtin.command: "{{ rhel2_ssh }} dnf install -y libvpx-1.14.1-2.el10"
+      timeout: 300
+      changed_when: true
+
+    - name: Seed Lightspeed data before the student steps
       block:
-        - name: Run insights-client on rhel2
+        - name: Run the initial insights-client upload on rhel2
           ansible.builtin.command: "{{ rhel2_ssh }} insights-client"
           register: _insights_run
           timeout: 300
           changed_when: true
       rescue:
-        # Don't rerun Module 01: it force-registers the host and changes packages.
-        # Repair only the Insights registration when the client reports stale state.
+        # Repair stale Lightspeed registration only during preparation, not during the student test.
         - name: Confirm this is the known machine-ID registration error
           ansible.builtin.assert:
             that:
@@ -84,9 +118,24 @@
           timeout: 300
           changed_when: true
 
+# Module 04 replays the student action without any registration recovery.
+- name: "Module 04 - Run insights-client on rhel2"
+  hosts: satellite
+  gather_facts: false
+  become: true
+  vars:
+    guid: "{{ lookup('ansible.builtin.env', 'GUID') }}"
+    rhel2: "rhel-{{ guid }}-2"
+  tasks:
+    - name: Run insights-client as the student does
+      ansible.builtin.command: "ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 root@{{ rhel2 }} insights-client"
+      register: _student_insights_run
+      timeout: 300
+      changed_when: true
+
     - name: Show insights-client output
       ansible.builtin.debug:
-        msg: "{{ _insights_run.stdout_lines | default([]) }}"
+        msg: "{{ _student_insights_run.stdout_lines | default([]) }}"
 
     - name: Wait for Lightspeed containers to process data
       ansible.builtin.pause:
@@ -160,4 +209,5 @@
           - "=== E2E Run Complete ==="
           - "Module 04: insights-client ran on rhel2 (advisor data generated)"
           - "Module 05: RHSA-2026:1472 applied, openssl {{ _pre_openssl.stdout }} → {{ _post_openssl.stdout }}"
-          - "Modules 01-03, 06: SKIPPED (informational or HCC browser-only)"
+          - "Module 01: Satellite registration and package baseline prepared"
+          - "Modules 02-03, 06: SKIPPED (informational or HCC browser-only)"
