@@ -42,6 +42,25 @@
         that: guid is match('^[a-z0-9]+$')
         fail_msg: "The Zero Touch runner must supply a valid lab GUID."
 
+    # Demolition fires POST /api/module-01-overview/setup and then
+    # GET /stream/qa/e2e back to back, so this play can start while the lab's own
+    # runtime-automation/module-01-overview/setup-satellite.sh is still running.
+    # That script force-registers rhel2 (`--force 1`); a second force-registration
+    # from here invalidates both and the E2E dies with "Unable to read consumer
+    # identity". Wait for the setup script (and the ssh commands it spawns) to
+    # exit before touching the Satellite.
+    - name: Wait for the lab Module 01 setup to finish
+      ansible.builtin.shell: |
+        ps -eo args= \
+          | grep -E 'setup[-]satellite|[s]sh .*[r]oot@rhel-{{ guid }}-2' \
+          | grep -v '[g]rep' || true
+      register: _module01_setup
+      until: (_module01_setup.stdout | trim) == ''
+      retries: 60
+      delay: 5
+      changed_when: false
+      check_mode: false
+
     - name: Generate the Satellite registration command for the lab host
       ansible.builtin.command:
         argv:
@@ -61,8 +80,17 @@
       changed_when: false
       no_log: true
 
+    # Belt-and-braces for older Demolition builds that still start the QA stage
+    # before setup finishes: retry the registration instead of failing on the
+    # first attempt. `no_log: true` hides the one-time registration token, so a
+    # failure here is rc-only in the play output - which is why run 189 was hard
+    # to diagnose (the task showed up censored at this line).
     - name: Register rhel2 with the lab Satellite
       ansible.builtin.command: "{{ rhel2_ssh }} {{ _registration_command.stdout | trim | quote }}"
+      register: _registration_run
+      until: _registration_run.rc == 0
+      retries: 12
+      delay: 10
       timeout: 300
       changed_when: true
       no_log: true
